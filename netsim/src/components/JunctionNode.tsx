@@ -4,17 +4,17 @@ export interface JunctionNodeData {
   label: string;
 }
 
-const ACCENT = "#e6edf3";
-const BG = "#0d1117";
+const CIRCLE_COLOR = "#c9d1d9";
 
-const handleStyle = {
-  width: 10,
-  height: 10,
-  background: ACCENT,
-  border: `2px solid ${BG}`,
+const handleStyle: React.CSSProperties = {
+  width: 8,
+  height: 8,
+  background: CIRCLE_COLOR,
+  border: "none",
+  borderRadius: "50%",
 };
 
-export default function JunctionNode({ data }: { data: JunctionNodeData }) {
+export default function JunctionNode() {
   return (
     <div
       style={{
@@ -27,39 +27,17 @@ export default function JunctionNode({ data }: { data: JunctionNodeData }) {
     >
       <div
         style={{
-          width: 50,
-          height: 50,
-          background: BG,
-          border: `2px solid ${ACCENT}`,
+          width: 20,
+          height: 20,
+          background: CIRCLE_COLOR,
           borderRadius: "50%",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          color: ACCENT,
-          fontSize: 12,
-          fontWeight: 700,
-          userSelect: "none",
           position: "relative",
-          fontFamily: "ui-monospace, Consolas, monospace",
         }}
       >
-        {data.label}
-
-        {/* Top — source + target stacked */}
         <Handle id="top-s" type="source" position={Position.Top} style={handleStyle} />
-        <Handle id="top-t" type="target" position={Position.Top} style={handleStyle} />
-
-        {/* Bottom */}
         <Handle id="bottom-s" type="source" position={Position.Bottom} style={handleStyle} />
-        <Handle id="bottom-t" type="target" position={Position.Bottom} style={handleStyle} />
-
-        {/* Left */}
         <Handle id="left-s" type="source" position={Position.Left} style={handleStyle} />
-        <Handle id="left-t" type="target" position={Position.Left} style={handleStyle} />
-
-        {/* Right */}
         <Handle id="right-s" type="source" position={Position.Right} style={handleStyle} />
-        <Handle id="right-t" type="target" position={Position.Right} style={handleStyle} />
       </div>
     </div>
   );

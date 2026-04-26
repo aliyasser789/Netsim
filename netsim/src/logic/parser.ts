@@ -44,6 +44,7 @@ function isTransistor(component: CircuitComponent): component is Transistor {
 export function parseNetlist(text: string): Circuit {
   const lines = text.split(/\r?\n/);
   const components: CircuitComponent[] = [];
+  const internalWires = new Set<string>();
 
   const transistorCounts: Record<TransistorType, number> = { PMOS: 0, NMOS: 0 };
   const gateCounts: Record<GateType, number> = {
@@ -61,7 +62,10 @@ export function parseNetlist(text: string): Circuit {
     const tokens = trimmed.split(/\s+/);
     const type = tokens[0];
 
-    if (isTransistorType(type)) {
+    if (type === "WIRE") {
+      if (tokens.length >= 2) internalWires.add(tokens[1]);
+      continue;
+    } else if (isTransistorType(type)) {
       if (tokens.length < 4) {
         throw new Error(
           `Line ${i + 1}: ${type} requires 3 arguments (GATE FROM TO).`,
@@ -107,6 +111,20 @@ export function parseNetlist(text: string): Circuit {
     } else {
       throw new Error(`Line ${i + 1}: unknown component type "${type}".`);
     }
+
+  }
+
+  // Pre-collect all gate/transistor output signals and all gate input signals
+  const gateOutputSet = new Set<string>();
+  const gateInputSet = new Set<string>();
+  for (const component of components) {
+    if (isTransistor(component)) {
+      gateOutputSet.add(component.to);
+      gateInputSet.add(component.gate);
+    } else {
+      gateOutputSet.add(component.output);
+      for (const s of component.inputs) gateInputSet.add(s);
+    }
   }
 
   const inputSet = new Set<string>();
@@ -119,6 +137,8 @@ export function parseNetlist(text: string): Circuit {
       if (
         !isPowerRail(signal) &&
         !isComponentTypeToken(signal) &&
+        !gateOutputSet.has(signal) &&
+        !internalWires.has(signal) &&
         !inputSet.has(signal)
       ) {
         inputSet.add(signal);
@@ -130,6 +150,8 @@ export function parseNetlist(text: string): Circuit {
         if (
           !isPowerRail(signal) &&
           !isComponentTypeToken(signal) &&
+          !gateOutputSet.has(signal) &&
+          !internalWires.has(signal) &&
           !inputSet.has(signal)
         ) {
           inputSet.add(signal);
@@ -143,10 +165,12 @@ export function parseNetlist(text: string): Circuit {
   const outputs: string[] = [];
   const outputSet = new Set<string>();
   for (const node of outputCandidates) {
-    if (isPowerRail(node) || inputSet.has(node) || outputSet.has(node)) continue;
+    if (isPowerRail(node) || outputSet.has(node)) continue;
+    if (gateInputSet.has(node)) continue;
+    if (internalWires.has(node)) continue;
     outputSet.add(node);
     outputs.push(node);
   }
 
-  return { components, inputs, outputs };
+  return { components, inputs, outputs, internalWires: Array.from(internalWires) };
 }

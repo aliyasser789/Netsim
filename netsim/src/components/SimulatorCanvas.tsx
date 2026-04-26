@@ -9,6 +9,7 @@ import {
   BackgroundVariant,
   Controls,
   Connection,
+  ConnectionMode,
   Edge,
   Node,
   useReactFlow,
@@ -20,6 +21,7 @@ import VddNode from './VddNode';
 import GndNode from './GndNode';
 import InputNode from './InputNode';
 import JunctionNode from './JunctionNode';
+import OutputNode from './OutputNode';
 import InputPanel from './InputPanel';
 import OutputPanel from './OutputPanel';
 import { Circuit, Transistor, SimulationState, TransistorType } from '../logic/types';
@@ -31,12 +33,10 @@ const nodeTypes = {
   gnd: GndNode,
   input: InputNode,
   junction: JunctionNode,
+  output: OutputNode,
 };
 
 // ─── Wire-based circuit builder ───────────────────────────────────────────────
-//
-// Derives all wire names purely from canvas edges using union-find to handle
-// multi-transistor nets. Never reads gate/from/to from node data.
 
 function buildCircuit(
   nodes: Node[],
@@ -44,6 +44,7 @@ function buildCircuit(
 ): { circuit: Circuit; powerValues: Record<string, 0 | 1>; errors: string[] } {
   const transistorNodes = nodes.filter(n => n.type === 'transistor');
   const inputNodes = nodes.filter(n => n.type === 'input');
+  const outputNodes = nodes.filter(n => n.type === 'output');
   const junctionNodes = nodes.filter(n => n.type === 'junction');
   const vddNodeIds = new Set(nodes.filter(n => n.type === 'vdd').map(n => n.id));
   const gndNodeIds = new Set(nodes.filter(n => n.type === 'gnd').map(n => n.id));
@@ -53,24 +54,66 @@ function buildCircuit(
   const powerValues: Record<string, 0 | 1> = { VDD: 1, GND: 0 };
 
   const inputSignals = inputNodes.map(n => (n.data as { signalName: string }).signalName);
+  const outputSignalNames = outputNodes.map(n => (n.data as { signalName: string }).signalName);
 
   if (transistorNodes.length > 0) {
     if (vddNodeIds.size === 0) addError('⚠️ Missing VDD node');
     if (gndNodeIds.size === 0) addError('⚠️ Missing GND node');
   }
 
-  // Returns the named net for power/input/junction nodes, null for transistors
+  // ─── Pre-resolve each junction's true net name via BFS ──────────────────────
+  // Builds adjacency for junction nodes only, then walks the graph (through
+  // chained junctions) until it hits a named node (GND, VDD, output, input).
+  // Priority: GND=0 > VDD=1 > OutputNode=2 > InputNode=3 > fallback=junc.id
+
+  const junctionNeighbors = new Map<string, string[]>();
+  for (const junc of junctionNodes) junctionNeighbors.set(junc.id, []);
+  for (const edge of edges) {
+    if (junctionNeighbors.has(edge.source)) junctionNeighbors.get(edge.source)!.push(edge.target);
+    if (junctionNeighbors.has(edge.target)) junctionNeighbors.get(edge.target)!.push(edge.source);
+  }
+
+  const junctionNetName = new Map<string, string>();
+  for (const junc of junctionNodes) {
+    const visited = new Set<string>();
+    const queue: string[] = [junc.id];
+    let bestName: string | null = null;
+    let bestPriority = 99;
+    const tryName = (name: string, p: number) => { if (p < bestPriority) { bestPriority = p; bestName = name; } };
+
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+
+      if (gndNodeIds.has(id))       { tryName('GND', 0); continue; }
+      if (vddNodeIds.has(id))       { tryName('VDD', 1); continue; }
+      const outN = outputNodes.find(n => n.id === id);
+      if (outN) { tryName((outN.data as { signalName: string }).signalName, 2); continue; }
+      const inpN = inputNodes.find(n => n.id === id);
+      if (inpN) { tryName((inpN.data as { signalName: string }).signalName, 3); continue; }
+      // Continue traversal only through other junctions; stop at transistors
+      if (junctionNeighbors.has(id)) {
+        for (const nb of junctionNeighbors.get(id)!) {
+          if (!visited.has(nb)) queue.push(nb);
+        }
+      }
+    }
+    junctionNetName.set(junc.id, bestName ?? junc.id);
+  }
+
+  // Returns the named net for power/input/output/junction nodes, null for transistors
   const getNamedNet = (nodeId: string): string | null => {
     if (vddNodeIds.has(nodeId)) return 'VDD';
     if (gndNodeIds.has(nodeId)) return 'GND';
     const inp = inputNodes.find(n => n.id === nodeId);
     if (inp) return (inp.data as { signalName: string }).signalName;
-    const junc = junctionNodes.find(n => n.id === nodeId);
-    if (junc) return (junc.data as { label: string }).label;
+    const out = outputNodes.find(n => n.id === nodeId);
+    if (out) return (out.data as { signalName: string }).signalName;
+    if (junctionNetName.has(nodeId)) return junctionNetName.get(nodeId)!;
     return null;
   };
 
-  // Maps a handle ID string to its canonical port name
   const canonHandle = (h: string | null | undefined): 'gate' | 'from' | 'to' | null => {
     if (!h) return null;
     if (h.includes('gate')) return 'gate';
@@ -79,7 +122,6 @@ function buildCircuit(
     return null;
   };
 
-  // Union-Find — each transistor port is `"${nodeId}:${'gate'|'from'|'to'}"`
   type PortKey = string;
   const ufParent = new Map<PortKey, PortKey>();
 
@@ -97,7 +139,6 @@ function buildCircuit(
     if (ra !== rb) ufParent.set(ra, rb);
   };
 
-  // Pre-initialize every transistor port
   for (const t of transistorNodes) {
     for (const h of ['gate', 'from', 'to']) {
       const p = `${t.id}:${h}`;
@@ -122,21 +163,17 @@ function buildCircuit(
     if (srcPort) portsWithEdges.add(srcPort);
     if (tgtPort) portsWithEdges.add(tgtPort);
 
-    // Assign named nets discovered via this edge
     if (srcPort && tgtNamed !== null) portNamedNet.set(srcPort, tgtNamed);
     if (tgtPort && srcNamed !== null) portNamedNet.set(tgtPort, srcNamed);
 
-    // Union two transistor ports that share the same net
     if (srcPort && tgtPort) ufUnion(srcPort, tgtPort);
   }
 
-  // Resolve root → named net after all unions are complete
   const rootToNamed = new Map<string, string>();
   Array.from(portNamedNet.entries()).forEach(([port, name]) => {
     rootToNamed.set(ufFind(port), name);
   });
 
-  // Auto-name intermediate nets
   const rootWireName = new Map<string, string>();
   let netIdx = 0;
 
@@ -149,7 +186,6 @@ function buildCircuit(
     return rootWireName.get(root)!;
   };
 
-  // Validate every transistor's wiring
   let hasUnwired = false;
   for (const t of transistorNodes) {
     const fromWire = getWire(t.id, 'from');
@@ -163,22 +199,10 @@ function buildCircuit(
     addError('⚠️ Unwired transistor — connect all handles (GATE, FROM, TO) before simulating');
   }
 
-  // Non-blocking junction warnings (disconnected junctions don't stop simulation)
-  const warnings: string[] = [];
-  for (const junc of junctionNodes) {
-    const hasEdge = edges.some(e => e.source === junc.id || e.target === junc.id);
-    if (!hasEdge) {
-      const label = (junc.data as { label: string }).label;
-      warnings.push(`⚠️ Disconnected junction — connect wires to junction node (label: ${label})`);
-    }
-  }
-
-  // Any blocking error stops simulation — keep inputs so InputPanel stays populated
   if (errors.length > 0) {
-    return { circuit: { components: [], inputs: inputSignals, outputs: [] }, powerValues, errors: [...errors, ...warnings] };
+    return { circuit: { components: [], inputs: inputSignals, outputs: [], internalWires: [] }, powerValues, errors };
   }
 
-  // Build the transistor list from resolved wires
   const transistors: Transistor[] = transistorNodes.map(t => ({
     id: t.id,
     type: (t.data as { type: TransistorType }).type,
@@ -187,17 +211,24 @@ function buildCircuit(
     to: getWire(t.id, 'to')!,
   }));
 
-  const reserved = new Set(['VDD', 'GND', ...inputSignals]);
-  const outputSet = new Set<string>();
-  transistors.forEach(t => {
-    if (!reserved.has(t.from)) outputSet.add(t.from);
-    if (!reserved.has(t.to)) outputSet.add(t.to);
-  });
+  // Use explicit OutputNode signal names if present, else auto-detect intermediate nets
+  let outputs: string[];
+  if (outputSignalNames.length > 0) {
+    outputs = outputSignalNames;
+  } else {
+    const reserved = new Set(['VDD', 'GND', ...inputSignals]);
+    const outputSet = new Set<string>();
+    transistors.forEach(t => {
+      if (!reserved.has(t.from)) outputSet.add(t.from);
+      if (!reserved.has(t.to)) outputSet.add(t.to);
+    });
+    outputs = Array.from(outputSet);
+  }
 
   return {
-    circuit: { components: transistors, inputs: inputSignals, outputs: Array.from(outputSet) },
+    circuit: { components: transistors, inputs: inputSignals, outputs, internalWires: [] },
     powerValues,
-    errors: warnings,
+    errors: [],
   };
 }
 
@@ -207,7 +238,7 @@ interface PendingInputDrop {
   position: { x: number; y: number };
 }
 
-interface PendingJunctionDrop {
+interface PendingOutputDrop {
   position: { x: number; y: number };
 }
 
@@ -222,16 +253,15 @@ function SimulatorCanvasInner() {
   const [pendingInputDrop, setPendingInputDrop] = useState<PendingInputDrop | null>(null);
   const [inputSignalName, setInputSignalName] = useState('');
 
-  const [pendingJunctionDrop, setPendingJunctionDrop] = useState<PendingJunctionDrop | null>(null);
-  const [junctionLabel, setJunctionLabel] = useState('');
+  const [pendingOutputDrop, setPendingOutputDrop] = useState<PendingOutputDrop | null>(null);
+  const [outputSignalName, setOutputSignalName] = useState('');
 
-  const [circuit, setCircuit] = useState<Circuit>({ components: [], inputs: [], outputs: [] });
+  const [circuit, setCircuit] = useState<Circuit>({ components: [], inputs: [], outputs: [], internalWires: [] });
   const [inputValues, setInputValues] = useState<Record<string, 0 | 1>>({});
   const [powerValues, setPowerValues] = useState<Record<string, 0 | 1>>({ VDD: 1, GND: 0 });
   const [simState, setSimState] = useState<SimulationState | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
 
-  // Rebuild circuit whenever topology changes
   useEffect(() => {
     const { circuit: newCircuit, powerValues: newPower, errors: newErrors } = buildCircuit(nodes, edges);
     setCircuit(newCircuit);
@@ -245,7 +275,6 @@ function SimulatorCanvasInner() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes, edges]);
 
-  // Re-run simulation whenever circuit, power values, or inputs change
   useEffect(() => {
     if (circuit.components.length === 0) { setSimState(null); return; }
     setSimState(simulateCircuit(circuit, { ...powerValues, ...inputValues }));
@@ -278,16 +307,21 @@ function SimulatorCanvasInner() {
         return;
       }
 
+      if (rawType === 'output') {
+        setPendingOutputDrop({ position });
+        setOutputSignalName('');
+        return;
+      }
+
       if (rawType === 'junction') {
-        setPendingJunctionDrop({ position });
-        setJunctionLabel('');
+        const id = `junc-${Date.now()}`;
+        setNodes(nds => [...nds, { id, type: 'junction', position, data: { label: id } }]);
         return;
       }
 
       const type = rawType as TransistorType;
       if (type !== 'PMOS' && type !== 'NMOS') return;
 
-      // Transistors are placed immediately — no modal
       setNodes(nds => [
         ...nds,
         { id: `t-${Date.now()}`, type: 'transistor', position, data: { type } },
@@ -307,27 +341,26 @@ function SimulatorCanvasInner() {
     setPendingInputDrop(null);
   }, [pendingInputDrop, inputSignalName, setNodes]);
 
-  const handleJunctionConfirm = useCallback(() => {
-    if (!pendingJunctionDrop) return;
-    const label = junctionLabel.trim();
-    if (!label) return;
+  const handleOutputConfirm = useCallback(() => {
+    if (!pendingOutputDrop) return;
+    const name = outputSignalName.trim();
+    if (!name) return;
     setNodes(nds => [
       ...nds,
-      { id: `junc-${Date.now()}`, type: 'junction', position: pendingJunctionDrop.position, data: { label } },
+      { id: `out-${Date.now()}`, type: 'output', position: pendingOutputDrop.position, data: { signalName: name } },
     ]);
-    setPendingJunctionDrop(null);
-  }, [pendingJunctionDrop, junctionLabel, setNodes]);
+    setPendingOutputDrop(null);
+  }, [pendingOutputDrop, outputSignalName, setNodes]);
 
   const handleInputChange = useCallback((name: string, value: 0 | 1) => {
     setInputValues(prev => ({ ...prev, [name]: value }));
   }, []);
 
   const canConfirmInput = inputSignalName.trim() !== '';
-  const canConfirmJunction = junctionLabel.trim() !== '';
+  const canConfirmOutput = outputSignalName.trim() !== '';
 
   return (
     <div style={s.root}>
-      {/* Error banner */}
       {errors.length > 0 && (
         <div style={s.errorBanner}>
           {errors.map((err, i) => (
@@ -336,7 +369,6 @@ function SimulatorCanvasInner() {
         </div>
       )}
 
-      {/* Sidebar + Canvas */}
       <div style={s.row}>
         <aside style={s.sidebar}>
           <span style={s.sidebarTitle}>Components</span>
@@ -373,6 +405,14 @@ function SimulatorCanvasInner() {
 
           <div
             draggable
+            onDragStart={e => { e.dataTransfer.setData('transistor-type', 'output'); e.dataTransfer.effectAllowed = 'move'; }}
+            style={outputItem()}
+          >
+            OUTPUT
+          </div>
+
+          <div
+            draggable
             onDragStart={e => { e.dataTransfer.setData('transistor-type', 'junction'); e.dataTransfer.effectAllowed = 'move'; }}
             style={junctionItem()}
           >
@@ -391,6 +431,7 @@ function SimulatorCanvasInner() {
           onDrop={onDrop}
           onDragOver={onDragOver}
           nodeTypes={nodeTypes}
+          connectionMode={ConnectionMode.Loose}
           defaultEdgeOptions={{ type: 'smoothstep' }}
           fitView
           style={{ background: '#0d1117', flex: 1 }}
@@ -400,7 +441,6 @@ function SimulatorCanvasInner() {
         </ReactFlow>
       </div>
 
-      {/* Input + Output bar */}
       <div style={s.bottomBar}>
         <div style={{ flex: 1 }}>
           <InputPanel inputs={circuit.inputs} values={inputValues} onChange={handleInputChange} />
@@ -450,41 +490,41 @@ function SimulatorCanvasInner() {
         </div>
       )}
 
-      {/* JUNCTION node name modal */}
-      {pendingJunctionDrop && (
-        <div style={s.overlay} onClick={() => setPendingJunctionDrop(null)}>
+      {/* OUTPUT node name modal */}
+      {pendingOutputDrop && (
+        <div style={s.overlay} onClick={() => setPendingOutputDrop(null)}>
           <div
             style={s.modal}
             onClick={e => e.stopPropagation()}
             onKeyDown={e => {
-              if (e.key === 'Enter') handleJunctionConfirm();
-              if (e.key === 'Escape') setPendingJunctionDrop(null);
+              if (e.key === 'Enter') handleOutputConfirm();
+              if (e.key === 'Escape') setPendingOutputDrop(null);
             }}
           >
             <div style={s.modalTitle}>
-              <span style={{ color: '#e6edf3' }}>JUNCTION</span> Wire
+              <span style={{ color: '#f0a040' }}>OUTPUT</span> Signal
             </div>
 
             <label style={s.fieldLabel}>
-              Wire name
+              Signal name
               <input
                 autoFocus
                 style={s.fieldInput}
-                value={junctionLabel}
-                onChange={e => setJunctionLabel(e.target.value)}
+                value={outputSignalName}
+                onChange={e => setOutputSignalName(e.target.value)}
                 placeholder="e.g. F"
               />
             </label>
 
             <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
               <button
-                style={{ ...s.confirmBtn, opacity: canConfirmJunction ? 1 : 0.45, cursor: canConfirmJunction ? 'pointer' : 'default' }}
-                onClick={handleJunctionConfirm}
-                disabled={!canConfirmJunction}
+                style={{ ...s.confirmBtn, opacity: canConfirmOutput ? 1 : 0.45, cursor: canConfirmOutput ? 'pointer' : 'default' }}
+                onClick={handleOutputConfirm}
+                disabled={!canConfirmOutput}
               >
                 Add
               </button>
-              <button style={s.cancelBtn} onClick={() => setPendingJunctionDrop(null)}>
+              <button style={s.cancelBtn} onClick={() => setPendingOutputDrop(null)}>
                 Cancel
               </button>
             </div>
@@ -558,15 +598,32 @@ function inputItem(): React.CSSProperties {
   };
 }
 
+function outputItem(): React.CSSProperties {
+  return {
+    width: '100%',
+    padding: '10px 0',
+    textAlign: 'center',
+    background: 'transparent',
+    border: '1.5px solid #f0a040',
+    borderRadius: 8,
+    color: '#f0a040',
+    fontWeight: 700,
+    fontSize: 13,
+    cursor: 'grab',
+    userSelect: 'none',
+    letterSpacing: 0.5,
+  };
+}
+
 function junctionItem(): React.CSSProperties {
   return {
     width: '100%',
     padding: '10px 0',
     textAlign: 'center',
     background: 'transparent',
-    border: '1.5px solid #e6edf3',
+    border: '1.5px solid #c9d1d9',
     borderRadius: 8,
-    color: '#e6edf3',
+    color: '#c9d1d9',
     fontWeight: 700,
     fontSize: 13,
     cursor: 'grab',

@@ -39,6 +39,15 @@ export default function TransistorNode({ data }: { data: TransistorNodeData }) {
   return (
     <div
       style={{
+        background: 'transparent',
+        border: 'none',
+        boxShadow: 'none',
+        padding: 0,
+        margin: 0,
+      }}
+    >
+    <div
+      style={{
         width: 80,
         height: 120,
         position: "relative",
@@ -64,12 +73,6 @@ export default function TransistorNode({ data }: { data: TransistorNodeData }) {
         height={120}
         style={{ position: "absolute", top: 0, left: 0, overflow: "visible" }}
       >
-        {/* Subtle node background */}
-        <rect
-          x={0.5} y={0.5} width={79} height={119} rx={6}
-          fill="#161b22"
-          stroke={accent} strokeWidth={0.5} strokeOpacity={0.35}
-        />
 
         {/* ── Semiconductor body (channel) vertical bar ── */}
         <line
@@ -170,6 +173,7 @@ export default function TransistorNode({ data }: { data: TransistorNodeData }) {
           {data.gate ?? "G"}
         </text>
       </svg>
+    </div>
     </div>
   );
 }

@@ -25,6 +25,7 @@ export interface Circuit {
   components: CircuitComponent[];
   inputs: string[];
   outputs: string[];
+  internalWires: string[];
 }
 
 export interface SimulationState {
